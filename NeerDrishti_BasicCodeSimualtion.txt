@@ -1,0 +1,209 @@
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <math.h>
+
+static const uint8_t PIN_RESOURCE=1, PIN_DEPTH=2, PIN_STRENGTH=3;
+static const uint8_t PIN_DISTANCE=4, PIN_NOISE=5, PIN_CONDUCTIVITY=6, PIN_POSITION=7;
+static const uint8_t PIN_SDA=8, PIN_SCL=9;
+static const uint8_t PIN_LED_R=10, PIN_LED_G=11, PIN_LED_B=12, PIN_BUZZER=13, PIN_CAL=14;
+static const uint8_t SD_CS=35, SD_SCK=36, SD_MOSI=37, SD_MISO=38;
+static const uint8_t OLED_W=128, OLED_H=64;
+Adafruit_SSD1306 oled(OLED_W, OLED_H, &Wire, -1);
+File logFile;
+bool oledOK=false, sdOK=false;
+
+const char *resourceName[] = {"NONE","NODULE","SULPHIDE","CRUST","REE"};
+const char *statusName[] = {"NORMAL","ANOMALY","HIGH"};
+struct Scenario { int resource; float targetCm, strength, distanceM, noisePct, conductivity, x; };
+Scenario cfg;
+bool forcedScenario=false;
+uint32_t sampleNo=0, rng=0x6D2B79F5UL;
+float lastX=0, emBase=0.15f, magBase=0.08f;
+float thresholdLow=15.0f, thresholdHigh=48.0f;
+float emWeight=0.60f, magWeight=0.40f;
+float calibratedConductivity=0.0f;
+float emHistory[8]={0}, magHistory[8]={0}; uint8_t histAt=0, histCount=0;
+float emFiltered=0, magFiltered=0, emRaw=0, magRaw=0, depthM=15, pitchDeg=0, rollDeg=0;
+float emAnom=0, magAnom=0, fusedScore=0, emOnlyScore=0, confidence=0;
+int stateCode=0; String targetClass="NONE"; float posX=0, posY=0;
+
+float clampf(float v,float lo,float hi){return v<lo?lo:(v>hi?hi:v);}
+float unitPot(uint8_t pin){return analogRead(pin)/4095.0f;}
+uint32_t xorshift32(){rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng;}
+float noiseSigned(){return ((xorshift32()&0xFFFF)/32767.5f)-1.0f;}
+int readResourceControl(){return (int)floorf(unitPot(PIN_RESOURCE)*5.0f);}
+
+void readEnvironmentControls(){
+  if(forcedScenario) return;
+  cfg.resource=readResourceControl(); if(cfg.resource>4) cfg.resource=4;
+  cfg.targetCm=roundf(unitPot(PIN_DEPTH)*6.0f)*5.0f; // 0,5,...,30 cm
+  cfg.strength=unitPot(PIN_STRENGTH)*100.0f;
+  cfg.distanceM=0.1f+unitPot(PIN_DISTANCE)*4.9f;
+  cfg.noisePct=unitPot(PIN_NOISE)*100.0f;
+  cfg.conductivity=unitPot(PIN_CONDUCTIVITY)*100.0f;
+  cfg.x=unitPot(PIN_POSITION)*100.0f;
+}
+float depthFactor(){return 1.0f/(1.0f+cfg.targetCm/15.0f);}
+float distanceFactor(){return expf(-cfg.distanceM/2.0f);}
+float noiseAmplitude(){return cfg.noisePct<25?0.018f:(cfg.noisePct<65?0.075f:0.22f);}
+
+void readEMSensors(){
+  const float emSignature[5]={0,0.70f,1.00f,0.42f,0.28f};
+  float bg=0.12f+0.0020f*cfg.conductivity;
+  float target=emSignature[cfg.resource]*(cfg.strength/100.0f)*depthFactor()*distanceFactor();
+  float drift=0.00012f*(float)(sampleNo%200);
+  emRaw=bg+target+drift+noiseAmplitude()*noiseSigned();
+}
+void readMagnetometer(){
+  const float magSignature[5]={0,0.44f,0.36f,0.82f,0.07f};
+  float target=magSignature[cfg.resource]*(cfg.strength/100.0f)*depthFactor()*distanceFactor();
+  magRaw=0.08f+target+0.0010f*(float)(sampleNo%100)+noiseAmplitude()*0.65f*noiseSigned();
+}
+void readDepth(){
+  depthM=15.0f+0.3f*sinf((float)sampleNo*0.08f);
+}
+void readIMU(){
+  float dx=posX-lastX;
+  pitchDeg=clampf(dx*0.08f,-15,15); rollDeg=2.0f*sinf((float)sampleNo*0.11f);
+  lastX=posX;
+}
+void filterSignals(){
+  emHistory[histAt]=emRaw; magHistory[histAt]=magRaw;
+  histAt=(histAt+1)%8; if(histCount<8) histCount++;
+  float es=0,ms=0; for(uint8_t i=0;i<histCount;i++){es+=emHistory[i];ms+=magHistory[i];}
+  emFiltered=es/histCount; magFiltered=ms/histCount;
+}
+void calculateBaseline(){
+  Scenario saved=cfg; bool savedForced=forcedScenario;
+  cfg.resource=0; cfg.strength=0;
+  float eSum=0,mSum=0;
+  for(uint8_t i=0;i<32;i++){readEMSensors();readMagnetometer();eSum+=emRaw;mSum+=magRaw;}
+  emBase=eSum/32.0f; magBase=mSum/32.0f; calibratedConductivity=cfg.conductivity;
+  cfg=saved; forcedScenario=savedForced;
+  Serial.print("# baseline averaged,EM0=");Serial.print(emBase,4);
+  Serial.print(",MAG0=");Serial.println(magBase,4);
+}
+void calculateAnomaly(){
+  emAnom=fmaxf(0,emFiltered-emBase); magAnom=fmaxf(0,magFiltered-magBase);
+  float e=clampf(emAnom/0.75f,0,1), m=clampf(magAnom/0.65f,0,1);
+  emOnlyScore=100.0f*e;
+  fusedScore=100.0f*((emWeight*e+magWeight*m)/(emWeight+magWeight));
+  float n=noiseAmplitude(); confidence=100.0f/(1.0f+7.0f*n);
+  confidence*=clampf((emAnom+magAnom+0.05f)/0.35f,0.25f,1.0f);
+  if(fusedScore<thresholdLow) stateCode=0; else if(fusedScore<thresholdHigh) stateCode=1; else stateCode=2;
+}
+void classifyResource(){
+  if(fusedScore<thresholdLow){targetClass="NONE";return;}
+  float ratio=emAnom/(magAnom+0.02f);
+  if(emAnom>0.35f && ratio>2.1f) targetClass="SULPHIDE?";
+  else if(magAnom>0.25f && ratio<1.2f) targetClass="CRUST?";
+  else if(ratio>2.1f && emAnom<0.24f) targetClass="REE?";
+  else if(ratio>=1.2f && ratio<=2.1f && emAnom>0.08f && magAnom>0.04f) targetClass="NODULE?";
+  else targetClass="REE?";
+}
+void updateDisplay(){
+  if(!oledOK)return;
+  oled.clearDisplay(); oled.setTextColor(SSD1306_WHITE);
+  oled.setTextSize(1); oled.setCursor(0,0); oled.println("GAHRAAI | SIM POD");
+  oled.print("Depth ");oled.print(depthM,1);oled.print("m / target ");oled.print(cfg.targetCm,0);oled.println("cm");
+  oled.print("EM ");oled.print(emFiltered,2);oled.print(" d ");oled.println(emAnom,2);
+  oled.print("MAG ");oled.print(magFiltered,2);oled.print(" d ");oled.println(magAnom,2);
+  oled.print("Fuse ");oled.print(fusedScore,0);oled.print(" EM-only ");oled.println(emOnlyScore,0);
+  oled.print("Confidence ");oled.print(confidence,0);oled.println("%");
+  oled.print("Status: ");oled.println(statusName[stateCode]);
+  oled.print("Potential: ");oled.println(targetClass);
+  oled.display();
+}
+void handleAlerts(){
+    digitalWrite(PIN_LED_R,stateCode>=1?HIGH:LOW);
+    digitalWrite(PIN_LED_G,stateCode<=1?HIGH:LOW);
+    digitalWrite(PIN_LED_B,LOW);
+  if(stateCode==2) tone(PIN_BUZZER,2200,110); else noTone(PIN_BUZZER);
+}
+void logData(){
+  char row[240];
+  snprintf(row,sizeof(row),"%lu,%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%.4f,%.1f,%.1f,%.1f,%s,%s,%.1f,%.1f,%.1f",
+    (unsigned long)millis(),posX,posY,depthM,emRaw,emFiltered,magRaw,magFiltered,
+    fusedScore,emOnlyScore,cfg.targetCm,targetClass.c_str(),statusName[stateCode],confidence,cfg.noisePct,cfg.distanceM);
+  Serial.println(row);
+  if(sdOK){logFile.println(row); if(!logFile) {sdOK=false;Serial.println("# SD write error; continuing CSV on serial");}}
+}
+void acquireAndProcess(){
+  readEnvironmentControls();
+  emBase += 0.0020f*(cfg.conductivity-calibratedConductivity);
+  calibratedConductivity=cfg.conductivity;
+  posX=cfg.x; posY=2.0f*sinf(posX*0.08f); readDepth(); readIMU();
+  readEMSensors(); readMagnetometer(); filterSignals(); calculateAnomaly(); classifyResource();
+  updateDisplay(); handleAlerts(); logData(); sampleNo++;
+}
+void setScenario(int resource,float targetCm,float strength,float distanceM,float noisePct,float conductivity,float x){
+  cfg={resource,targetCm,strength,distanceM,noisePct,conductivity,x}; forcedScenario=true;
+}
+void liveMode(){forcedScenario=false; Serial.println("# LIVE controls enabled; adjust the 7 potentiometers.");}
+void runTest(int n){
+  switch(n){
+    case 1:setScenario(0,0,0,0.2,5,35,10);break;
+    case 2:setScenario(0,0,0,0.2,95,35,20);break;
+    case 3:setScenario(1,5,90,0.4,8,35,30);break;
+    case 4:setScenario(1,30,90,0.4,8,35,40);break;
+    case 5:setScenario(2,10,92,0.5,12,35,50);break;
+    case 6:setScenario(3,10,90,0.5,10,35,60);break;
+    case 7:setScenario(4,5,100,0.1,18,35,70);break;
+    case 8:setScenario(1,8,75,0.4,10,35,80);break;
+    case 9:setScenario(0,0,0,0.2,100,35,90);break;
+    default:Serial.println("# Use TEST 1..9");return;
+  }
+  Serial.print("# TEST ");Serial.println(n);
+    calculateBaseline(); histCount=0; histAt=0;
+    for(uint8_t i=0;i<4;i++){if(n==8)cfg.x=80.0f+5.0f*i;acquireAndProcess();delay(250);}
+  forcedScenario=false;
+}
+void runDemo(){
+  const Scenario path[10]={
+    {0,0,0,0.4,6,35,0},{0,0,0,0.4,6,35,10},{1,15,50,0.5,9,35,20},
+    {1,10,55,0.45,8,35,30},{1,5,95,0.35,6,35,40},{1,5,95,0.35,6,35,50},
+    {0,0,0,0.4,6,35,60},{2,10,90,0.45,8,35,70},{0,0,0,0.4,6,35,80},{0,0,0,0.4,6,35,90}};
+  Serial.println("# DEMO P1..P10; potential signatures only");
+    cfg=path[0]; forcedScenario=true; calculateBaseline();
+    for(uint8_t p=0;p<10;p++){cfg=path[p];forcedScenario=true;histCount=0;histAt=0;Serial.print("# P");Serial.println(p+1);acquireAndProcess();delay(250);}
+  forcedScenario=false;
+}
+void handleSerial(){
+  if(!Serial.available())return;
+  String cmd=Serial.readStringUntil('\n');cmd.trim();cmd.toUpperCase();
+  if(cmd=="DEMO")runDemo();
+  else if(cmd=="LIVE")liveMode();
+  else if(cmd=="CAL"){readEnvironmentControls();calculateBaseline();}
+    else if(cmd.startsWith("THRESH ")){float lo,hi;if(sscanf(cmd.c_str()+7,"%f %f",&lo,&hi)==2 && lo>=0 && hi>lo && hi<=100){thresholdLow=lo;thresholdHigh=hi;Serial.print("# thresholds=");Serial.print(lo);Serial.print(",");Serial.println(hi);}else Serial.println("# Use THRESH low high (0..100, high>low)");}
+    else if(cmd.startsWith("WEIGHTS ")){float ew,mw;if(sscanf(cmd.c_str()+8,"%f %f",&ew,&mw)==2 && ew>=0 && mw>=0 && ew+mw>0){emWeight=ew;magWeight=mw;Serial.print("# weights EM/MAG=");Serial.print(ew,2);Serial.print("/");Serial.println(mw,2);}else Serial.println("# Use WEIGHTS em mag (nonnegative; sum>0)");}
+    else if(cmd.startsWith("TEST "))runTest(cmd.substring(5).toInt());
+    else if(cmd.length())Serial.println("# Commands: DEMO, TEST 1..9, LIVE, CAL, THRESH low high, WEIGHTS em mag");
+}
+void setup(){
+  Serial.begin(115200); delay(300);
+  analogReadResolution(12);
+  pinMode(PIN_LED_R,OUTPUT);pinMode(PIN_LED_G,OUTPUT);pinMode(PIN_LED_B,OUTPUT);pinMode(PIN_BUZZER,OUTPUT);
+  pinMode(PIN_CAL,INPUT_PULLUP);
+  Wire.begin(PIN_SDA,PIN_SCL);
+  oledOK=oled.begin(SSD1306_SWITCHCAPVCC,0x3C);
+  if(oledOK){oled.clearDisplay();oled.display();}
+  SPI.begin(SD_SCK,SD_MISO,SD_MOSI,SD_CS);
+  sdOK=SD.begin(SD_CS,SPI,4000000);
+  if(sdOK){logFile=SD.open("/gahraai.csv",FILE_APPEND);if(logFile&&logFile.size()==0)logFile.println("timestamp_ms,x_pct,y_sim,depth_m,EM_raw,EM_filtered,MAG_raw,MAG_filtered,fused_score,EM_only_score,target_depth_cm,potential_signature,status,confidence_pct,noise_pct,distance_m");}
+  Serial.println("GAHRAAI sensor-pod prototype | synthetic signals; not mineral confirmation");
+  Serial.println("# CSV: timestamp_ms,x_pct,y_sim,depth_m,EM_raw,EM_filtered,MAG_raw,MAG_filtered,fused_score,EM_only_score,target_depth_cm,potential_signature,status,confidence_pct,noise_pct,distance_m");
+  Serial.print("# OLED=");Serial.print(oledOK?"OK":"unavailable");Serial.print(" SD=");Serial.println(sdOK?"OK":"unavailable (serial CSV active)");
+
+  readEnvironmentControls(); cfg.resource=0; cfg.strength=0; calculateBaseline();
+}
+void loop(){
+  handleSerial();
+  static uint32_t lastSample=0; static bool lastCal=HIGH;
+  bool calNow=digitalRead(PIN_CAL);
+  if(lastCal==HIGH && calNow==LOW){readEnvironmentControls();calculateBaseline();delay(30);}
+  lastCal=calNow;
+  if(millis()-lastSample>=1000){lastSample=millis();if(!forcedScenario)acquireAndProcess();}
+}
